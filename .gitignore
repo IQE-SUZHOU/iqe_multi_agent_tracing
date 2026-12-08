@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# C6 adapter smoke outbox
+.c6-outbox/

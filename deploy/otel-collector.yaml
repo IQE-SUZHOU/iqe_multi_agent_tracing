@@ -1,0 +1,36 @@
+extensions:
+  file_storage/c6:
+    directory: /var/lib/otelcol/c6
+    create_directory: true
+    timeout: 1s
+    fsync: true
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  otlphttp/c6:
+    endpoint: http://c6-trace:8090
+    encoding: json
+    headers:
+      Authorization: Bearer ${env:C6_API_TOKEN}
+    sending_queue:
+      enabled: true
+      storage: file_storage/c6
+      queue_size: 10000
+      num_consumers: 1
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 0s
+
+service:
+  extensions: [file_storage/c6]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlphttp/c6]

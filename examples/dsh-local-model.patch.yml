@@ -1,0 +1,11 @@
+# 本机联调用的 headless 叠加补丁：补默认模型（本机 strata OpenAI 兼容服务）
+# 与全权限预设。换环境时替换为团队自己的模型 provider 配置。
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: strata-local
+    model: qwen3.8-flash-next-iq3_xxs
+- id: permission
+  name: "@deepseek-ai/dsh-permission-presets"
+  config:
+    defaultPreset: danger-full-access

@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: c6
+      POSTGRES_USER: c6
+      POSTGRES_PASSWORD: ${C6_POSTGRES_PASSWORD:?Set C6_POSTGRES_PASSWORD}
+    volumes:
+      - c6-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U c6 -d c6"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  c6-trace:
+    build: .
+    environment:
+      C6_DATABASE_URL: postgresql://c6:${C6_POSTGRES_PASSWORD}@postgres:5432/c6
+      C6_API_TOKENS: ${C6_API_TOKENS:?Set C6_API_TOKENS}
+      C6_AMQP_ENABLED: ${C6_AMQP_ENABLED:-false}
+      C6_AMQP_URL: ${C6_AMQP_URL:-}
+      C6_AMQP_CMD_EXCHANGE: ${C6_AMQP_CMD_EXCHANGE:-ci.cmd}
+      C6_AMQP_RESULT_EXCHANGE: ${C6_AMQP_RESULT_EXCHANGE:-ci.result}
+      C6_AMQP_EVENT_EXCHANGE: ${C6_AMQP_EVENT_EXCHANGE:-ci.event}
+    ports:
+      - "${C6_HTTP_PORT:-8090}:8090"
+    networks:
+      default: {}
+      ci-broker: {}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/readyz')"]
+      interval: 10s
+      timeout: 4s
+      retries: 10
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.120.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./deploy/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - c6-otel-buffer:/var/lib/otelcol
+    environment:
+      C6_API_TOKEN: ${C6_API_TOKENS:?Set C6_API_TOKENS}
+    ports:
+      - "4318:4318"
+    depends_on:
+      c6-trace:
+        condition: service_healthy
+      otel-storage-init:
+        condition: service_completed_successfully
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    profiles: ["bus"]
+    environment:
+      RABBITMQ_DEFAULT_USER: c6
+      RABBITMQ_DEFAULT_PASS: ${C6_RABBITMQ_PASSWORD:-c6-local-only-change-me}
+    ports:
+      - "${C6_RABBITMQ_PORT:-5673}:5672"
+      - "${C6_RABBITMQ_MANAGEMENT_PORT:-15673}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  otel-storage-init:
+    image: busybox:1.36
+    user: "0:0"
+    command:
+      - sh
+      - -c
+      - mkdir -p /var/lib/otelcol/c6 && chown -R 10001:10001 /var/lib/otelcol
+    volumes:
+      - c6-otel-buffer:/var/lib/otelcol
+    restart: "no"
+
+volumes:
+  c6-postgres:
+  c6-otel-buffer:
+
+networks:
+  ci-broker:
+    name: iqe-c6-link
+    external: true

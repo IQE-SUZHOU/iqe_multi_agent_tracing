@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#ffffff" />
+    <title>C6 链路追踪</title>
+    <link rel="stylesheet" href="/ui/app.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="rail" aria-label="主导航">
+        <div class="brand-mark">C6</div>
+        <div class="rail-nav">
+          <a class="rail-item active" href="/ui/" aria-label="链路追踪" title="链路追踪">
+            <span class="rail-icon">⌁</span>
+          </a>
+          <a class="rail-item" href="/docs" aria-label="API 文档" title="API 文档">
+            <span class="rail-icon">↗</span>
+          </a>
+        </div>
+        <div class="rail-foot">C6</div>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">OBSERVABILITY / C6</p>
+            <h1>链路追踪</h1>
+            <p class="subtitle">从任务派发到 Agent 执行结果，按真实观察顺序查看完整链路。</p>
+          </div>
+          <div class="top-actions">
+            <button id="refresh-button" class="button secondary" type="button">刷新</button>
+            <a class="button primary" href="/docs">API 文档 <span>↗</span></a>
+          </div>
+        </header>
+
+        <section class="toolbar card" aria-label="查询条件">
+          <div class="field task-search">
+            <label for="task-id">任务 ID</label>
+            <div class="search-row">
+              <input id="task-id" type="search" placeholder="输入 task_id，例如 task_..." autocomplete="off" />
+              <button id="load-task" class="button primary" type="button">查看链路</button>
+            </div>
+          </div>
+          <div class="field token-field">
+            <label for="api-token">访问令牌</label>
+            <input id="api-token" type="password" placeholder="Bearer token" autocomplete="off" />
+          </div>
+          <label class="live-toggle"><input id="auto-refresh" type="checkbox" /> <span>自动刷新</span></label>
+        </section>
+
+        <div id="notice" class="notice" role="status" aria-live="polite"></div>
+
+        <section class="content-grid">
+          <aside class="task-panel card">
+            <div class="panel-heading">
+              <div>
+                <p class="section-kicker">RECENT RUNS</p>
+                <h2>最近任务</h2>
+              </div>
+              <span id="task-count" class="count-badge">0</span>
+            </div>
+            <div class="recent-search">
+              <input id="recent-filter" type="search" placeholder="筛选任务 ID" autocomplete="off" />
+            </div>
+            <div id="recent-tasks" class="recent-list" aria-live="polite"></div>
+          </aside>
+
+          <section class="trace-panel">
+            <div id="empty-state" class="card empty-state">
+              <div class="empty-glyph">⌁</div>
+              <h2>选择一个任务开始追踪</h2>
+              <p>输入任务 ID，或从左侧最近任务中选择一条链路。</p>
+            </div>
+
+            <div id="trace-view" class="hidden">
+              <section class="trace-header card">
+                <div class="trace-title-row">
+                  <div>
+                    <p class="section-kicker">TASK TRACE</p>
+                    <h2 id="trace-task-id" class="mono">—</h2>
+                  </div>
+                  <span id="trace-status" class="status-chip">—</span>
+                </div>
+                <div class="summary-grid">
+                  <div><span>步骤</span><strong id="summary-steps">—</strong></div>
+                  <div><span>子任务</span><strong id="summary-subtasks">—</strong></div>
+                  <div><span>开始</span><strong id="summary-start">—</strong></div>
+                  <div><span>结束</span><strong id="summary-end">—</strong></div>
+                </div>
+              </section>
+
+              <section class="timeline-card card">
+                <div class="panel-heading timeline-heading">
+                  <div>
+                    <p class="section-kicker">WORKFLOW</p>
+                    <h2>执行链路</h2>
+                  </div>
+                  <span class="helper-text">按派发序号排列</span>
+                </div>
+                <div id="timeline" class="timeline"></div>
+              </section>
+
+              <section id="event-panel" class="event-card card hidden">
+                <div class="panel-heading timeline-heading">
+                  <div>
+                    <p class="section-kicker">AGENT DETAIL</p>
+                    <h2 id="event-title">步骤明细</h2>
+                  </div>
+                  <button id="close-events" class="icon-button" type="button" aria-label="关闭明细">×</button>
+                </div>
+                <div id="agent-events" class="agent-events"></div>
+              </section>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+    <script src="/ui/app.js" defer></script>
+  </body>
+</html>
