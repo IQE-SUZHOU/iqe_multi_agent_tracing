@@ -141,11 +141,43 @@ async function loadEvents(taskId, stepId, attempt) {
       const attrs = event.attrs || {};
       const tool = attrs["gen_ai.tool.name"] || attrs["gen_ai.tool.call.id"];
       const summary = event.summary || tool || attrs.output_keys?.join(", ") || "该事件没有摘要";
-      return `<article class="agent-event"><div class="event-seq">#${event.agent_seq ?? "—"}</div><div class="event-kind">${escapeHtml(event.kind)}<span class="event-source">${escapeHtml(event.source)} · ${escapeHtml(formatTime(event.ts_agent || event.ts_ingest))}</span></div><div class="event-detail"><p class="event-summary">${escapeHtml(summary)}</p><code>${escapeHtml(event.status || "")}${event.duration_ms != null ? ` · ${event.duration_ms} ms` : ""}</code>${event.content_ref ? `<span class="event-ref">content: ${escapeHtml(event.content_ref)}</span>` : ""}</div></article>`;
+      return `<article class="agent-event"><div class="event-seq">#${event.agent_seq ?? "—"}</div><div class="event-kind">${escapeHtml(event.kind)}<span class="event-source">${escapeHtml(event.source)} · ${escapeHtml(formatTime(event.ts_agent || event.ts_ingest))}</span></div><div class="event-detail"><p class="event-summary">${escapeHtml(summary)}</p><code>${escapeHtml(event.status || "")}${event.duration_ms != null ? ` · ${event.duration_ms} ms` : ""}</code>${event.content_ref ? `<button class="event-ref" type="button" data-content-id="${escapeHtml(event.content_ref)}">查看正文 · content: ${escapeHtml(event.content_ref)}</button>` : ""}</div></article>`;
     }).join("") : '<div class="recent-empty">当前步骤还没有 Agent 明细</div>';
     $("event-panel").classList.remove("hidden");
     setNotice("");
   } catch (error) { setNotice(error.message); }
+}
+
+async function requestText(path) {
+  if (!token()) throw new Error("请先填写访问令牌");
+  const response = await fetch(path, { headers: apiHeaders() });
+  if (!response.ok) {
+    let detail = `请求失败（${response.status}）`;
+    try { detail = (await response.json())?.detail || detail; } catch (_) { /* non-JSON error body */ }
+    throw new Error(detail);
+  }
+  return response.text();
+}
+
+async function showContent(contentId) {
+  $("content-title").textContent = contentId;
+  $("content-body").textContent = "正在读取正文…";
+  $("content-modal").classList.remove("hidden");
+  try {
+    const raw = await requestText(`/api/v1/content/${encodeURIComponent(contentId)}`);
+    let text = raw;
+    try { text = JSON.stringify(JSON.parse(raw), null, 2); } catch (_) { /* plain text body */ }
+    const limit = 200000;
+    $("content-body").textContent = text.length > limit
+      ? `${text.slice(0, limit)}\n\n…（已截断，正文共 ${text.length} 字符）`
+      : text;
+  } catch (error) {
+    $("content-body").textContent = `读取失败：${error.message}`;
+  }
+}
+
+function closeContent() {
+  $("content-modal").classList.add("hidden");
 }
 
 function configureAutoRefresh() {
@@ -162,4 +194,11 @@ $("recent-filter").addEventListener("input", async () => { try { await loadRecen
 $("api-token").addEventListener("change", () => loadRecent().catch((error) => setNotice(error.message)));
 $("auto-refresh").addEventListener("change", configureAutoRefresh);
 $("close-events").addEventListener("click", () => $("event-panel").classList.add("hidden"));
+$("agent-events").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-content-id]");
+  if (button) showContent(button.dataset.contentId);
+});
+$("close-content").addEventListener("click", closeContent);
+$("content-modal").addEventListener("click", (event) => { if (event.target === $("content-modal")) closeContent(); });
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeContent(); });
 

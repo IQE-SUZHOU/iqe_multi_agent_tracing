@@ -133,7 +133,13 @@ input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(65, 118, 2
 .event-detail { min-width: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .event-detail .event-summary { margin: 0 0 5px; color: var(--text); }
 .event-detail code { color: var(--muted); font: 12px/1.5 var(--mono); }
-.event-ref { display: inline-block; margin-top: 5px; color: var(--accent-strong); font: 11px var(--mono); }
+.event-ref { display: flex; width: fit-content; margin-top: 6px; padding: 0; border: 0; background: none; color: var(--accent-strong); font: 11px var(--mono); cursor: pointer; }
+.event-ref:hover { text-decoration: underline; }
+
+.modal { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 24px; background: rgba(15, 17, 21, 0.45); }
+.modal-card { width: min(920px, 100%); max-height: min(80vh, 780px); display: flex; flex-direction: column; background: var(--surface); border-radius: var(--radius); box-shadow: var(--shadow); }
+.modal-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 20px 22px; border-bottom: 1px solid var(--border-soft); }
+.content-body { margin: 0; padding: 18px 22px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); color: var(--text); }
 
 @media (max-width: 980px) {
   .toolbar { grid-template-columns: 1fr 1fr; }
