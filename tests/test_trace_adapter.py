@@ -64,8 +64,8 @@ def test_session_events_keep_agent_seq_order() -> None:
     assert [event.agent_seq for event in session.events] == [1, 2, 3, 4, 5]
     assert session.events[-1].status == "ok"
     assert session.events[-1].duration_ms == 200
-    assert session.events[2].content is not None
-    assert session.events[2].content.body.startswith(b'{"tool": "bash"')
+    assert session.events[2].contents
+    assert session.events[2].contents[0].body.startswith(b'{"tool": "bash"')
 
 
 def test_otlp_payload_roundtrips_through_normalizer() -> None:
@@ -91,8 +91,8 @@ def test_otlp_payload_roundtrips_through_normalizer() -> None:
     assert result.attempt == 2
     assert result.status == "completed"
     assert result.duration_ms == 40
-    assert result.content_ref == session.events[2].content.content_id
-    assert result.content_len == len(session.events[2].content.body)
+    assert result.content_ref == session.events[2].contents[0].content_id
+    assert result.content_len == sum(len(part.body) for part in session.events[2].contents)
     assert result.attrs["gen_ai.tool.name"] == "bash"
     assert result.attrs["gen_ai.tool.call.id"] == "call-1"
 
@@ -106,7 +106,7 @@ def test_outbox_roundtrip_preserves_batch(tmp_path) -> None:
     assert restored.trace_id == session.trace_id
     assert restored.data_source == "dsh"
     assert restored.otlp_payload() == session.otlp_payload()
-    assert restored.events[2].content.body == session.events[2].content.body
+    assert restored.events[2].contents[0].body == session.events[2].contents[0].body
 
 
 def test_send_uploads_contents_before_the_batch() -> None:
@@ -123,11 +123,82 @@ def test_send_uploads_contents_before_the_batch() -> None:
     session.send(FakeClient())
     content_ids = [item[1] for item in calls if item[0] == "content"]
     assert content_ids == [
-        session.events[1].content.content_id,
-        session.events[2].content.content_id,
+        session.events[1].contents[0].content_id,
+        session.events[2].contents[0].content_id,
     ]
     assert calls[-1][0] == "otlp"
     assert len(calls[-1][1]["resourceSpans"][0]["scopeSpans"][0]["spans"]) == 5
+
+
+def test_oversized_content_is_chunked_on_utf8_boundaries() -> None:
+    session = StepTraceSession(_CONTEXT)
+    session.content_chunk_bytes = 16
+    text = "故障复现" * 30
+    event = session.tool_result("bash", "call-x", result=text)
+
+    assert len(event.contents) > 1
+    assert all(len(part.body) <= 16 for part in event.contents)
+    joined = b"".join(part.body for part in event.contents)
+    assert json.loads(joined.decode("utf-8"))["result"] == text
+    assert len({part.content_id for part in event.contents}) == len(event.contents)
+
+    span = session.otlp_payload()["resourceSpans"][0]["scopeSpans"][0]["spans"][-1]
+    attrs = {item["key"]: item["value"] for item in span["attributes"]}
+    assert attrs["c6.content_ref"]["stringValue"] == event.contents[0].content_id
+    assert attrs["c6.content_parts"]["intValue"] == str(len(event.contents))
+    assert attrs["c6.content_refs"]["stringValue"] == ",".join(
+        part.content_id for part in event.contents
+    )
+    assert attrs["c6.content_len"]["intValue"] == str(len(joined))
+
+
+def test_send_uploads_every_chunk_and_batches_otlp() -> None:
+    calls: list[tuple[str, object]] = []
+
+    class FakeClient:
+        def put_content(self, context, content):
+            calls.append(("content", content.content_id))
+
+        def send_otlp(self, payload):
+            calls.append(("otlp", payload))
+
+    session = StepTraceSession(_CONTEXT)
+    session.content_chunk_bytes = 16
+    session.start(time_ns=1)
+    session.tool_result("bash", "call-1", result="故障" * 40, time_ns=2)
+    session.finish("ok", time_ns=3)
+    session.otlp_batch_bytes = 100  # 单个 span 就超限，一批只装一个
+    session.send(FakeClient())
+
+    content_ids = [item[1] for item in calls if item[0] == "content"]
+    expected = [part.content_id for event in session.events for part in event.contents]
+    assert len(expected) > 2
+    assert content_ids == expected
+    batches = [item[1] for item in calls if item[0] == "otlp"]
+    assert len(batches) == len(session.events)
+    spans = [
+        span
+        for batch in batches
+        for span in batch["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    ]
+    assert [span["spanId"] for span in spans] == [
+        event.span_id for event in session.events
+    ]
+
+
+def test_load_accepts_v1_outbox(tmp_path) -> None:
+    session = _session()
+    data = session.to_dict()
+    data["version"] = 1
+    for item in data["events"]:
+        contents = item.pop("contents")
+        item["content"] = contents[0] if contents else None
+    path = tmp_path / "v1.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    restored = StepTraceSession.load(path)
+    assert restored.events[2].contents[0].body == session.events[2].contents[0].body
+    assert restored.otlp_payload() == session.otlp_payload()
 
 
 def test_send_otlp_raises_on_rejected_spans(monkeypatch) -> None:

@@ -3,9 +3,11 @@
 A worker builds a :class:`StepTraceSession` from the command envelope, records
 events while the runtime executes, persists the session to a local outbox
 before the business receipt is published, and sends it after the RabbitMQ
-publish confirm. Sending uploads content first and then one OTLP batch, so a
-retry only re-sends idempotent parts: ``PUT /api/v1/content`` dedupes by
-``content_id`` + SHA-256 and C6 dedupes spans by ``agent_seq``.
+publish confirm. Oversized bodies are split into ``content_chunk_bytes``
+chunks and the OTLP payload is posted in ``otlp_batch_bytes`` batches so the
+server-side 64MB/16MB limits stay out of play. A retry only re-sends
+idempotent parts: ``PUT /api/v1/content`` dedupes by ``content_id`` + SHA-256
+and C6 dedupes spans by ``agent_seq``.
 """
 
 import base64
@@ -21,6 +23,9 @@ from urllib.request import Request, urlopen
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _SUMMARY_LIMIT = 2048
+# C6 服务端限制是单条 content 64MB、单批 OTLP 16MB；客户端留一半余量
+_CONTENT_CHUNK_BYTES = 32 * 1024 * 1024
+_OTLP_BATCH_BYTES = 8 * 1024 * 1024
 
 
 class TraceSendError(RuntimeError):
@@ -61,7 +66,7 @@ class SpanEvent:
     status: str | None = None
     duration_ms: int | None = None
     summary: str | None = None
-    content: TraceContent | None = None
+    contents: list[TraceContent] = field(default_factory=list)
     attributes: dict[str, Any] = field(default_factory=dict)
 
 
@@ -73,6 +78,8 @@ class StepTraceSession:
     data_source: str = "adapter"
     trace_id: str = field(default_factory=lambda: secrets.token_hex(16))
     events: list[SpanEvent] = field(default_factory=list)
+    content_chunk_bytes: int = _CONTENT_CHUNK_BYTES
+    otlp_batch_bytes: int = _OTLP_BATCH_BYTES
     _agent_seq: int = 0
     _started_ns: int | None = None
 
@@ -88,12 +95,12 @@ class StepTraceSession:
         time_ns: int | None = None,
     ) -> SpanEvent:
         if isinstance(payload, str):
-            content = TraceContent(new_ulid(), "context", payload.encode("utf-8"), "text/plain")
+            contents = self._make_contents("context", payload.encode("utf-8"), "text/plain")
         else:
             body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
-            content = TraceContent(new_ulid(), "context", body)
+            contents = self._make_contents("context", body)
         return self._emit(
-            "context", time_ns or time.time_ns(), summary=summary, content=content
+            "context", time_ns or time.time_ns(), summary=summary, contents=contents
         )
 
     def tool_call(
@@ -104,18 +111,18 @@ class StepTraceSession:
         arguments: Any = None,
         time_ns: int | None = None,
     ) -> SpanEvent:
-        content = None
+        contents: list[TraceContent] = []
         if arguments is not None:
             body = json.dumps(
                 {"tool": name, "call_id": call_id, "arguments": arguments},
                 ensure_ascii=False,
                 default=str,
             ).encode("utf-8")
-            content = TraceContent(new_ulid(), "tool_call", body)
+            contents = self._make_contents("tool_call", body)
         return self._emit(
             "tool_call",
             time_ns or time.time_ns(),
-            content=content,
+            contents=contents,
             attributes={"gen_ai.tool.name": name, "gen_ai.tool.call.id": call_id},
         )
 
@@ -130,7 +137,7 @@ class StepTraceSession:
         is_error: bool = False,
         time_ns: int | None = None,
     ) -> SpanEvent:
-        content = None
+        contents: list[TraceContent] = []
         if result is not None:
             body = json.dumps(
                 {
@@ -144,13 +151,13 @@ class StepTraceSession:
                 ensure_ascii=False,
                 default=str,
             ).encode("utf-8")
-            content = TraceContent(new_ulid(), "tool_result", body)
+            contents = self._make_contents("tool_result", body)
         return self._emit(
             "tool_result",
             time_ns or time.time_ns(),
             status=status,
             duration_ms=duration_ms,
-            content=content,
+            contents=contents,
             attributes={"gen_ai.tool.name": name, "gen_ai.tool.call.id": call_id},
         )
 
@@ -169,6 +176,14 @@ class StepTraceSession:
             duration_ms = max(0, (now - self._started_ns) // 1_000_000)
         return self._emit("step_finished", now, status=status, duration_ms=duration_ms)
 
+    def _make_contents(
+        self, kind: str, body: bytes, media_type: str = "application/json"
+    ) -> list[TraceContent]:
+        return [
+            TraceContent(new_ulid(), kind, chunk, media_type)
+            for chunk in _split_utf8(body, self.content_chunk_bytes)
+        ]
+
     def _emit(
         self,
         kind: str,
@@ -177,7 +192,7 @@ class StepTraceSession:
         status: str | None = None,
         duration_ms: int | None = None,
         summary: str | None = None,
-        content: TraceContent | None = None,
+        contents: list[TraceContent] | None = None,
         attributes: dict[str, Any] | None = None,
     ) -> SpanEvent:
         self._agent_seq += 1
@@ -189,50 +204,56 @@ class StepTraceSession:
             status=status,
             duration_ms=duration_ms,
             summary=summary[:_SUMMARY_LIMIT] if summary else None,
-            content=content,
+            contents=list(contents or []),
             attributes=dict(attributes or {}),
         )
         self.events.append(event)
         return event
 
     def otlp_payload(self) -> dict[str, Any]:
-        spans = []
-        for event in self.events:
-            attrs: dict[str, Any] = {
-                "c6.task_id": self.context.task_id,
-                "c6.attempt": self.context.attempt,
-                "c6.step_id": self.context.step_id,
-                "c6.kind": event.kind,
-                "c6.agent_seq": event.agent_seq,
-                "c6.source": "agent",
-                "c6.data_source": self.data_source,
-            }
-            if self.context.sub_task_id:
-                attrs["c6.sub_task_id"] = self.context.sub_task_id
-            if self.context.stage:
-                attrs["c6.stage"] = self.context.stage
-            if self.context.action:
-                attrs["c6.action"] = self.context.action
-            if event.status is not None:
-                attrs["c6.status"] = event.status
-            if event.duration_ms is not None:
-                attrs["c6.duration_ms"] = event.duration_ms
-            if event.summary:
-                attrs["c6.summary"] = event.summary
-            if event.content:
-                attrs["c6.content_ref"] = event.content.content_id
-                attrs["c6.content_len"] = len(event.content.body)
-            attrs.update(event.attributes)
-            spans.append(
-                {
-                    "traceId": self.trace_id,
-                    "spanId": event.span_id,
-                    "name": event.kind,
-                    "startTimeUnixNano": str(event.time_ns),
-                    "endTimeUnixNano": str(event.time_ns),
-                    "attributes": [_attribute(key, value) for key, value in attrs.items()],
-                }
-            )
+        return self._batch_payload([self._span_dict(event) for event in self.events])
+
+    def _span_dict(self, event: SpanEvent) -> dict[str, Any]:
+        attrs: dict[str, Any] = {
+            "c6.task_id": self.context.task_id,
+            "c6.attempt": self.context.attempt,
+            "c6.step_id": self.context.step_id,
+            "c6.kind": event.kind,
+            "c6.agent_seq": event.agent_seq,
+            "c6.source": "agent",
+            "c6.data_source": self.data_source,
+        }
+        if self.context.sub_task_id:
+            attrs["c6.sub_task_id"] = self.context.sub_task_id
+        if self.context.stage:
+            attrs["c6.stage"] = self.context.stage
+        if self.context.action:
+            attrs["c6.action"] = self.context.action
+        if event.status is not None:
+            attrs["c6.status"] = event.status
+        if event.duration_ms is not None:
+            attrs["c6.duration_ms"] = event.duration_ms
+        if event.summary:
+            attrs["c6.summary"] = event.summary
+        if event.contents:
+            attrs["c6.content_ref"] = event.contents[0].content_id
+            attrs["c6.content_len"] = sum(len(part.body) for part in event.contents)
+            if len(event.contents) > 1:
+                attrs["c6.content_parts"] = len(event.contents)
+                attrs["c6.content_refs"] = ",".join(
+                    part.content_id for part in event.contents
+                )
+        attrs.update(event.attributes)
+        return {
+            "traceId": self.trace_id,
+            "spanId": event.span_id,
+            "name": event.kind,
+            "startTimeUnixNano": str(event.time_ns),
+            "endTimeUnixNano": str(event.time_ns),
+            "attributes": [_attribute(key, value) for key, value in attrs.items()],
+        }
+
+    def _batch_payload(self, spans: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "resourceSpans": [
                 {
@@ -246,7 +267,7 @@ class StepTraceSession:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
             "context": {
                 "task_id": self.context.task_id,
                 "step_id": self.context.step_id,
@@ -268,16 +289,15 @@ class StepTraceSession:
                     "duration_ms": event.duration_ms,
                     "summary": event.summary,
                     "attributes": event.attributes,
-                    "content": (
+                    "contents": [
                         {
-                            "content_id": event.content.content_id,
-                            "kind": event.content.kind,
-                            "media_type": event.content.media_type,
-                            "body_b64": base64.b64encode(event.content.body).decode("ascii"),
+                            "content_id": content.content_id,
+                            "kind": content.kind,
+                            "media_type": content.media_type,
+                            "body_b64": base64.b64encode(content.body).decode("ascii"),
                         }
-                        if event.content
-                        else None
-                    ),
+                        for content in event.contents
+                    ],
                 }
                 for event in self.events
             ],
@@ -311,7 +331,10 @@ class StepTraceSession:
         session._started_ns = data.get("started_ns")
         session._agent_seq = int(data.get("agent_seq", 0))
         for item in data.get("events", []):
-            content = item.get("content")
+            raw_contents = item.get("contents")
+            if raw_contents is None:  # v1 outbox 只有单个 content 字段
+                single = item.get("content")
+                raw_contents = [single] if single else []
             session.events.append(
                 SpanEvent(
                     kind=item["kind"],
@@ -322,26 +345,39 @@ class StepTraceSession:
                     duration_ms=item.get("duration_ms"),
                     summary=item.get("summary"),
                     attributes=item.get("attributes") or {},
-                    content=(
+                    contents=[
                         TraceContent(
                             content_id=content["content_id"],
                             kind=content["kind"],
                             media_type=content.get("media_type", "application/json"),
                             body=base64.b64decode(content["body_b64"]),
                         )
-                        if content
-                        else None
-                    ),
+                        for content in raw_contents
+                    ],
                 )
             )
         return session
 
     def send(self, client: "C6Client") -> None:
-        """Upload contents, then post one OTLP batch (call after publish confirm)."""
+        """Upload contents, then post OTLP batches (call after publish confirm)."""
         for event in self.events:
-            if event.content:
-                client.put_content(self.context, event.content)
-        client.send_otlp(self.otlp_payload())
+            for content in event.contents:
+                client.put_content(self.context, content)
+        spans = [self._span_dict(event) for event in self.events]
+        if not spans:
+            client.send_otlp(self._batch_payload([]))
+            return
+        batch: list[dict[str, Any]] = []
+        batch_bytes = 0
+        for span in spans:
+            span_bytes = len(json.dumps(span, ensure_ascii=False).encode("utf-8"))
+            if batch and batch_bytes + span_bytes > self.otlp_batch_bytes:
+                client.send_otlp(self._batch_payload(batch))
+                batch, batch_bytes = [], 0
+            batch.append(span)
+            batch_bytes += span_bytes
+        if batch:
+            client.send_otlp(self._batch_payload(batch))
 
 
 class C6Client:
@@ -443,3 +479,21 @@ def _attribute(key: str, value: Any) -> dict[str, Any]:
     if isinstance(value, int):
         return {"key": key, "value": {"intValue": str(value)}}
     return {"key": key, "value": {"stringValue": str(value)}}
+
+
+def _split_utf8(body: bytes, limit: int) -> list[bytes]:
+    """按字节上限切分，回退到 UTF-8 字符边界，保证每片都能独立解码。"""
+    if limit <= 0 or len(body) <= limit:
+        return [body]
+    parts: list[bytes] = []
+    start = 0
+    while len(body) - start > limit:
+        end = start + limit
+        while end > start and (body[end] & 0xC0) == 0x80:
+            end -= 1
+        if end == start:  # 单字符超过上限时无法再退，保底硬切
+            end = start + limit
+        parts.append(body[start:end])
+        start = end
+    parts.append(body[start:])
+    return parts

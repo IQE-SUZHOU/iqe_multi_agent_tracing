@@ -54,13 +54,18 @@ def verify_trace(
         raise SystemExit("agent_seq 不是从 1 连续递增")
 
     content_refs = [event["content_ref"] for event in events if event["content_ref"]]
+    known_refs = set(content_refs)
+    rows_by_seq = {row["agent_seq"]: row for row in events}
     for event in session.events:
-        if event.content and event.content.content_id not in content_refs:
-            raise SystemExit(f"事件缺少正文字段: {event.kind}")
-        if event.content:
-            stored = client.content(event.content.content_id)
-            if stored != event.content.body:
-                raise SystemExit(f"正文内容不一致: {event.content.content_id}")
+        row = rows_by_seq.get(event.agent_seq) or {}
+        refs_attr = (row.get("attrs") or {}).get("c6.content_refs") or ""
+        event_refs = known_refs | set(filter(None, refs_attr.split(",")))
+        for content in event.contents:
+            if content.content_id not in event_refs:
+                raise SystemExit(f"事件缺少正文字段: {event.kind} {content.content_id}")
+            stored = client.content(content.content_id)
+            if stored != content.body:
+                raise SystemExit(f"正文内容不一致: {content.content_id}")
 
     tools = [
         (event["attrs"].get("gen_ai.tool.call.id"), event["attrs"].get("gen_ai.tool.name"))

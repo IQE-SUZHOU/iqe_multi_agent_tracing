@@ -107,7 +107,7 @@ def run_dsh(harness, prompt, emit_tool):
 
 ### headless 适配器
 
-`iqe_c6_trace.adapters.trace` 提供 `StepContext`、`StepTraceSession` 和 `C6Client`：会话按 `agent_seq` 累积事件、生成 OTLP JSON、序列化 outbox，`send()` 先传正文再发批次。`iqe_c6_trace.adapters.dsh` 负责启动 `dsh --profile headless --json`、逐行解析并映射事件。Worker 只需决定落盘与发送时机：
+`iqe_c6_trace.adapters.trace` 提供 `StepContext`、`StepTraceSession` 和 `C6Client`：会话按 `agent_seq` 累积事件、生成 OTLP JSON、序列化 outbox。`send()` 先上传全部正文（超过 32MB 的正文按 UTF-8 字符边界自动分片，事件属性给出 `c6.content_parts` / `c6.content_refs` 分片清单），再按 8MB 上限分批发送 OTLP（C6 服务端限制是单条正文 64MB、单批 16MB）。`iqe_c6_trace.adapters.dsh` 负责启动 `dsh --profile headless --json`、逐行解析并映射事件。Worker 只需决定落盘与发送时机：
 
 ```python
 from iqe_c6_trace.adapters.dsh import trace_dsh_step

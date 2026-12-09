@@ -60,7 +60,7 @@ def test_mapper_pairs_command_execution_items() -> None:
     }
     assert result.duration_ms == 400
     assert result.status == "completed"
-    body = json.loads(result.content.body)
+    body = json.loads(result.contents[0].body)
     assert body["result"] == {
         "exit_code": 0,
         "output": "hi\n",
@@ -92,7 +92,7 @@ def test_mapper_keeps_completion_only_items() -> None:
     assert result.attributes["gen_ai.tool.name"] == "filesystem.read_file"
     assert result.attributes["gen_ai.tool.call.id"] == "run-2:item_5"
     assert result.duration_ms is None
-    body = json.loads(result.content.body)
+    body = json.loads(result.contents[0].body)
     assert body["result"]["content"] == [{"type": "text", "text": "# hi"}]
 
 
@@ -106,7 +106,7 @@ def test_mapper_flags_nonzero_exit_code() -> None:
     }
     mapper.apply(frame, 3_000_000_000)
     assert session.events[-1].status == "failed"
-    assert json.loads(session.events[-1].content.body)["is_error"] is True
+    assert json.loads(session.events[-1].contents[0].body)["is_error"] is True
 
 
 def _fake_codex(tmp_path, body: str, exit_code: int = 0, final_text: str = "fake final reply"):
