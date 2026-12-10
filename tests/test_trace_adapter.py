@@ -220,12 +220,13 @@ def test_client_requires_token() -> None:
         C6Client("http://c6.example:18090", "")
 
 
-def test_dsh_mapper_pairs_calls_and_ignores_chatter() -> None:
+def test_dsh_mapper_pairs_calls_and_records_thinking() -> None:
     session = StepTraceSession(_CONTEXT, data_source="dsh")
     session.start()
     mapper = DshEventMapper(session)
 
-    assert mapper.apply({"type": "thinking", "text": "..."}, 1) is False
+    assert mapper.apply({"type": "thinking", "text": "先列目录再决定"}, 500_000_000) is True
+    assert mapper.apply({"type": "thinking", "text": ""}, 600_000_000) is False
     assert (
         mapper.apply(
             {"type": "tool_call", "callId": "c1", "tool": "bash", "input": {"command": "ls"}},
@@ -244,15 +245,29 @@ def test_dsh_mapper_pairs_calls_and_ignores_chatter() -> None:
 
     assert [event.kind for event in session.events] == [
         "step_started",
+        "reasoning",
         "tool_call",
         "tool_result",
         "tool_result",
     ]
-    assert session.events[2].duration_ms == 250
-    assert session.events[2].status == "completed"
-    assert session.events[1].attributes["gen_ai.tool.name"] == "bash"
-    assert session.events[3].attributes["gen_ai.tool.name"] == "unknown"
-    assert session.events[3].duration_ms is None
+    reasoning = session.events[1]
+    assert reasoning.summary == "先列目录再决定"
+    assert reasoning.contents[0].media_type == "text/plain"
+    assert reasoning.contents[0].body.decode("utf-8") == "先列目录再决定"
+    assert session.events[3].duration_ms == 250
+    assert session.events[3].status == "completed"
+    assert session.events[2].attributes["gen_ai.tool.name"] == "bash"
+    assert session.events[4].attributes["gen_ai.tool.name"] == "unknown"
+    assert session.events[4].duration_ms is None
+
+
+def test_dsh_mapper_can_disable_thinking() -> None:
+    session = StepTraceSession(_CONTEXT, data_source="dsh")
+    session.start()
+    mapper = DshEventMapper(session, record_thinking=False)
+
+    assert mapper.apply({"type": "thinking", "text": "不记录"}, 1_000_000_000) is False
+    assert [event.kind for event in session.events] == ["step_started"]
 
 
 def _fake_dsh(tmp_path, body: str, exit_code: int = 0):
@@ -314,6 +329,32 @@ def test_trace_dsh_step_records_ok_status(tmp_path) -> None:
     ]
     assert session.events[-1].status == "ok"
     assert session.events[4].summary == "done"
+
+
+def test_trace_dsh_step_records_thinking_by_default(tmp_path) -> None:
+    script = _fake_dsh(
+        tmp_path,
+        '{"type":"session","sessionId":"session-test"}\n'
+        '{"type":"thinking","text":"先确认输出再回答"}\n'
+        '{"type":"tool_call","callId":"c1","tool":"bash","input":{"command":"echo hi"}}\n'
+        '{"type":"tool_result","callId":"c1","status":"completed","result":"hi\\n"}\n'
+        '{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}\n'
+        '{"type":"final","text":"done"}\n',
+    )
+    session = StepTraceSession(_CONTEXT, data_source="dsh")
+    trace_dsh_step(session, "hello", dsh_bin=str(script))
+    assert [event.kind for event in session.events] == [
+        "step_started",
+        "reasoning",
+        "tool_call",
+        "tool_result",
+        "step_finished",
+    ]
+    assert session.events[1].contents[0].body.decode("utf-8") == "先确认输出再回答"
+
+    quiet = StepTraceSession(_CONTEXT, data_source="dsh")
+    trace_dsh_step(quiet, "hello", dsh_bin=str(script), record_thinking=False)
+    assert "reasoning" not in [event.kind for event in quiet.events]
 
 
 def test_trace_dsh_step_marks_failure_and_timeout(tmp_path) -> None:

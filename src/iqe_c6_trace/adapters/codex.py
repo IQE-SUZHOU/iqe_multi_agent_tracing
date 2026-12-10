@@ -1,10 +1,11 @@
 """Codex CLI (``codex exec --json``) adapter for C6 tracing.
 
-Workers read the JSONL stdout of a non-interactive Codex run. Only
+Workers read the JSONL stdout of a non-interactive Codex run.
 ``command_execution`` and ``mcp_tool_call`` items become Agent detail, paired by
-``run_ref:item.id``; ``turn.completed`` / ``turn.failed`` and the process exit
-code decide the ``step_finished`` status. The final reply is read from
-``--output-last-message`` for business validation.
+``run_ref:item.id``; completed ``reasoning`` items become full-text
+``reasoning`` events (unless ``record_thinking`` is off); ``turn.completed`` /
+``turn.failed`` and the process exit code decide the ``step_finished`` status.
+The final reply is read from ``--output-last-message`` for business validation.
 """
 
 import secrets
@@ -166,12 +167,34 @@ def _is_error(item: dict[str, Any], item_type: str, status: str | None) -> bool:
     return False
 
 
+def _reasoning_text(item: dict[str, Any]) -> str:
+    """Reasoning items carry raw text on some versions and summary parts on others."""
+    text = str(item.get("text") or "").strip()
+    if text:
+        return text
+    parts = item.get("summary")
+    if isinstance(parts, list):
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in parts
+            if isinstance(part, dict) and part.get("text")
+        ).strip()
+    return ""
+
+
 class CodexEventMapper:
     """Maps Codex JSONL frames onto C6 step events."""
 
-    def __init__(self, session: StepTraceSession, run_ref: str | None = None) -> None:
+    def __init__(
+        self,
+        session: StepTraceSession,
+        run_ref: str | None = None,
+        *,
+        record_thinking: bool = True,
+    ) -> None:
         self.session = session
         self.run_ref = run_ref or secrets.token_hex(8)
+        self.record_thinking = record_thinking
         self._started_ns: dict[str, int] = {}
 
     def set_run_ref(self, run_ref: str) -> None:
@@ -182,7 +205,17 @@ class CodexEventMapper:
         if frame_type not in ("item.started", "item.completed"):
             return False
         item = frame.get("item")
-        if not isinstance(item, dict) or item.get("type") not in _TOOL_ITEM_TYPES:
+        if not isinstance(item, dict):
+            return False
+        if item.get("type") == "reasoning":
+            if frame_type != "item.completed" or not self.record_thinking:
+                return False
+            text = _reasoning_text(item)
+            if not text:
+                return False
+            self.session.reasoning(text, time_ns=arrived_ns)
+            return True
+        if item.get("type") not in _TOOL_ITEM_TYPES:
             return False
         item_id = str(item.get("id") or "")
         if not item_id:
@@ -220,19 +253,22 @@ def trace_codex_step(
     *,
     context_payload: Any = None,
     context_summary: str | None = None,
+    record_thinking: bool = True,
     record_decision: bool = False,
     run_ref: str | None = None,
     **run_options: Any,
 ) -> CodexRunResult:
-    """Run Codex for one step attempt and record start/tool/finish events.
+    """Run Codex for one step attempt and record start/reasoning/tool/finish events.
 
-    ``record_decision`` copies the final reply into a ``decision`` summary;
-    leave it off when the reply may contain data not cleared for C6.
+    ``record_thinking`` stores completed reasoning items verbatim as
+    ``reasoning`` events. ``record_decision`` copies the final reply into a
+    ``decision`` summary; leave it off when the reply may contain data not
+    cleared for C6.
     """
     session.start()
     if context_payload is not None:
         session.record_context(context_payload, summary=context_summary)
-    mapper = CodexEventMapper(session, run_ref)
+    mapper = CodexEventMapper(session, run_ref, record_thinking=record_thinking)
 
     def _on_frame(frame: dict[str, Any], arrived_ns: int) -> None:
         if frame.get("type") == "thread.started" and frame.get("thread_id"):

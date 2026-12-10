@@ -2,9 +2,10 @@
 
 The Python DSH SDK is not published, so workers integrate through the
 ``dsh --profile headless --json`` command and parse its newline-delimited run
-events. Only ``tool_call`` / ``tool_result`` frames become Agent detail; the
-session id, final message and turn finish reason drive business validation and
-the ``step_finished`` status.
+events. ``tool_call`` / ``tool_result`` frames become Agent detail, ``thinking``
+frames become full-text ``reasoning`` events (unless ``record_thinking`` is
+off), and the session id, final message and turn finish reason drive business
+validation and the ``step_finished`` status.
 """
 
 from collections.abc import Callable
@@ -91,13 +92,20 @@ def run_dsh_headless(
 class DshEventMapper:
     """Maps DSH JSONL frames onto C6 step events, pairing tool calls by callId."""
 
-    def __init__(self, session: StepTraceSession) -> None:
+    def __init__(self, session: StepTraceSession, *, record_thinking: bool = True) -> None:
         self.session = session
+        self.record_thinking = record_thinking
         self._names: dict[str, str] = {}
         self._started_ns: dict[str, int] = {}
 
     def apply(self, frame: dict[str, Any], arrived_ns: int) -> bool:
         frame_type = frame.get("type")
+        if frame_type == "thinking":
+            text = str(frame.get("text") or "")
+            if not self.record_thinking or not text:
+                return False
+            self.session.reasoning(text, time_ns=arrived_ns)
+            return True
         call_id = str(frame.get("callId") or "")
         if not call_id:
             return False
@@ -138,18 +146,21 @@ def trace_dsh_step(
     *,
     context_payload: Any = None,
     context_summary: str | None = None,
+    record_thinking: bool = True,
     record_decision: bool = False,
     **run_options: Any,
 ) -> DshRunResult:
-    """Run DSH for one step attempt and record start/tool/finish events.
+    """Run DSH for one step attempt and record start/reasoning/tool/finish events.
 
-    ``record_decision`` copies the final message into a ``decision`` summary;
-    leave it off when the final message may contain data not cleared for C6.
+    ``record_thinking`` stores every thinking block verbatim as a ``reasoning``
+    event. ``record_decision`` copies the final message into a ``decision``
+    summary; leave it off when the final message may contain data not cleared
+    for C6.
     """
     session.start()
     if context_payload is not None:
         session.record_context(context_payload, summary=context_summary)
-    mapper = DshEventMapper(session)
+    mapper = DshEventMapper(session, record_thinking=record_thinking)
     try:
         result = run_dsh_headless(prompt, on_event=mapper.apply, **run_options)
     except BaseException as exc:

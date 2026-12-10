@@ -40,10 +40,11 @@ C 组已提供接收、入库和查询服务。自行搭建联调环境时，先
 | `context` | 确定本步业务输入时 | 构建号、制品或上游证据引用等获准采集的上下文 |
 | `tool_call` | 运行时发出工具调用事件时 | `gen_ai.tool.name`、`gen_ai.tool.call.id`、脱敏后的参数正文引用 |
 | `tool_result` | 运行时发出工具结束事件时 | 同一个调用 ID、结果正文引用。退出码、错误类别和工具耗时可作为正文中的结构化字段 |
+| `reasoning` | 运行时发出模型思考块时（DSH `thinking` 帧 / Codex `reasoning` item） | 思考全文以 `text/plain` 正文引用入库，`c6.summary` 保留前 2048 字符；由 `record_thinking` 控制，默认开启 |
 | `decision` | Worker 或 Skill 产出可用于业务复盘的解释时 | 在 `c6.summary` 中记录结论、主要依据和证据引用，当前摘要最长 2048 字符 |
 | `step_finished` | Worker 完成本次执行并形成业务回执时 | `c6.status` 取已发布回执的 `payload.status`，`c6.duration_ms` 填本步总耗时 |
 
-在写入本地暂存前，按工具和业务场景配置字段白名单、脱敏和长度限制。决策摘要来自业务输出或证据归纳。原始模型推理、完整会话日志、运行时指令和凭据留在运行端。字段不可用时省略该字段，或由适配层标记缺失来源。
+在写入本地暂存前，按工具和业务场景配置字段白名单、脱敏和长度限制。决策摘要来自业务输出或证据归纳。完整会话日志、运行时指令和凭据留在运行端；模型思考块按 `record_thinking` 开关处理，默认全量入库，内容未获准进入 C6 时关闭。
 
 `agent_seq` 按本次执行的采集顺序分配，独立于 DSH 的 `event.seq` 和 Codex 的 `item.id`。重发保持同一事件的步骤键、序号和 span ID。编排层发出新的 `attempt` 时，该次执行从 1 重新编号。
 
@@ -122,7 +123,7 @@ result = trace_dsh_step(
     session, prompt,
     dsh_bin="dsh", patch="<团队模型补丁>", cwd=work_dir, timeout=300,
     context_payload={"build": build_id}, context_summary="执行上下文",
-    record_decision=False,
+    record_thinking=True, record_decision=False,
 )
 session.save(outbox_path)   # 发布回执前落盘，状态为待确认
 # … 发布业务回执并收到 RabbitMQ 正向确认 …
@@ -134,15 +135,16 @@ session.send(C6Client(c6_base_url, token, collector_url=collector_url))
 | `session` | 读取 `sessionId` 供运行端诊断，不单独上报 |
 | `tool_call` | 上报 `tool_call`，`c6.agent_seq` 递增，`gen_ai.tool.name` 取 `tool`，参数写入正文 |
 | `tool_result` | 按 `callId` 配对上报 `tool_result`，状态、本地耗时和结果写入正文 |
+| `thinking` | 上报 `reasoning`：思考全文（`text/plain`）入库；`record_thinking=False` 时整帧忽略 |
 | `status`（`turn_end`）+ 进程退出码 | 决定 `step_finished` 的 `c6.status`：`completed` 且退出码 0 为 `ok`，否则 `failed`；超时为 `timeout` |
 | `final` | 仅 `record_decision=True` 时截断为 `decision` 摘要 |
-| `thinking`、`text` 等 | 不上报，留在运行端 |
+| `text` 等其余帧 | 不上报，留在运行端 |
 
 适配器自动写入 `c6.source=agent` 和 `c6.data_source=dsh`，步骤明细接口可直接查到。已知限制：
 
 - headless 帧不带事件时间，`ts_agent` 取 Worker 读到该行的本地时间；耗时为本地观察值。
-- headless 只暴露 `tool_call`/`tool_result`，没有 token 级或更细的运行事件；`callId` 仅在同一次运行内配对。
-- 字段白名单和脱敏仍按第 2 节在 Worker 的 `arguments`/`result` 上完成；`record_decision=True` 会把最终回复写入摘要，内容未获准进入 C6 时不要开启。
+- headless 只暴露 `tool_call`/`tool_result`/`thinking` 等运行帧，没有 token 级事件；`callId` 仅在同一次运行内配对。
+- 字段白名单和脱敏仍按第 2 节在 Worker 的 `arguments`/`result` 上完成；`record_decision=True` 会把最终回复写入摘要，内容未获准进入 C6 时不要开启。`record_thinking` 默认开启，思考全文入库前如含敏感原文应在 Worker 侧关闭或预处理。
 - 已实测版本为 DSH 0.2.0-rc.2，升级后先用样例任务核对帧类型和字段名。
 
 真实 DSH 的端到端冒烟（落盘 outbox → 模拟发布确认 → 上传 → 轮询核对）：
@@ -230,7 +232,7 @@ result = trace_codex_step(
     output_last_message=f"{work_dir}/answer.txt",
     extra_args=["-c", 'model_provider="团队 provider"', "-s", "workspace-write"],
     context_payload={"build": build_id}, context_summary="执行上下文",
-    record_decision=False,
+    record_thinking=True, record_decision=False,
 )
 session.save(outbox_path)   # 发布回执前落盘，状态为待确认
 # … 发布业务回执并收到 RabbitMQ 正向确认 …
@@ -242,14 +244,15 @@ session.send(C6Client(c6_base_url, token, collector_url=collector_url))
 | `thread.started` | 取 `thread_id` 作为调用 ID 前缀（`thread_id:item.id`），供运行端诊断，不单独上报 |
 | `item.started`（`command_execution`、`mcp_tool_call`） | 上报 `tool_call`：`command` 或 `arguments` 写入正文，`agent_seq` 递增 |
 | `item.updated` | 不上报，仅用于运行端进度反馈 |
-| `item.completed`（同类 item） | 上报 `tool_result`：退出码、聚合输出或 MCP 结果写入正文，附状态与本地耗时 |
+| `item.completed`（`reasoning`） | 上报 `reasoning`：`text`（或 `summary` 各段拼接）全文入库；`record_thinking=False` 时忽略 |
+| `item.completed`（同类工具 item） | 上报 `tool_result`：退出码、聚合输出或 MCP 结果写入正文，附状态与本地耗时 |
 | `agent_message` | 不单独上报；`--output-last-message` 文件作为最终回复，文件缺失时回退最后一条 `agent_message` |
 | `turn.completed` / `turn.failed` + 进程退出码 | 决定 `step_finished`：`completed` 且退出码 0 为 `ok`，否则 `failed`；超时为 `timeout` |
 
 适配器自动写入 `c6.source=agent` 和 `c6.data_source=codex`。已知限制：
 
 - JSONL 帧不带事件时间，`ts_agent` 取 Worker 读到该行的本地时间；工具耗时是 `item.started` 到 `item.completed` 的本地观察值，极快命令可能为 0。
-- 只有 `command_execution` 和 `mcp_tool_call` 两类 item 会上报；`item.updated` 和 `agent_message` 留在运行端。
+- 只有 `command_execution`、`mcp_tool_call` 与 `reasoning` 三类 item 会上报；`item.updated` 和 `agent_message` 留在运行端。
 - 只收到完成事件时仍会记录结果，但耗时为 null（调用开始时间未知）。
 - `command` 是完整命令行，`aggregated_output` 可能较大，按第 2 节做白名单、截断和脱敏后再写入正文；单份正文上限 64 MiB。
 - `record_decision=True` 会把最终回复写入摘要，内容未获准进入 C6 时不要开启。

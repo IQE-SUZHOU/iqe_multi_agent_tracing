@@ -109,6 +109,51 @@ def test_mapper_flags_nonzero_exit_code() -> None:
     assert json.loads(session.events[-1].contents[0].body)["is_error"] is True
 
 
+def test_mapper_records_completed_reasoning_items() -> None:
+    session = StepTraceSession(_CONTEXT)
+    session.start()
+    mapper = CodexEventMapper(session, "run-r")
+
+    started = {
+        "type": "item.started",
+        "item": {"id": "item_9", "type": "reasoning"},
+    }
+    assert mapper.apply(started, 1_000_000_000) is False
+    completed = {
+        "type": "item.completed",
+        "item": {"id": "item_9", "type": "reasoning", "text": "先跑测试再改代码"},
+    }
+    assert mapper.apply(completed, 1_500_000_000) is True
+
+    event = session.events[-1]
+    assert event.kind == "reasoning"
+    assert event.summary == "先跑测试再改代码"
+    assert event.contents[0].media_type == "text/plain"
+    assert event.contents[0].body.decode("utf-8") == "先跑测试再改代码"
+
+
+def test_mapper_supports_reasoning_summary_parts_and_switch() -> None:
+    session = StepTraceSession(_CONTEXT)
+    session.start()
+    mapper = CodexEventMapper(session, "run-s")
+    completed = {
+        "type": "item.completed",
+        "item": {
+            "id": "item_10",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "第一步"}, {"text": "第二步"}],
+        },
+    }
+    assert mapper.apply(completed, 2_000_000_000) is True
+    assert session.events[-1].contents[0].body.decode("utf-8") == "第一步\n第二步"
+
+    quiet = StepTraceSession(_CONTEXT)
+    quiet.start()
+    off = CodexEventMapper(quiet, "run-s", record_thinking=False)
+    assert off.apply(completed, 3_000_000_000) is False
+    assert [event.kind for event in quiet.events] == ["step_started"]
+
+
 def _fake_codex(tmp_path, body: str, exit_code: int = 0, final_text: str = "fake final reply"):
     script = tmp_path / "fake-codex"
     script.write_text(

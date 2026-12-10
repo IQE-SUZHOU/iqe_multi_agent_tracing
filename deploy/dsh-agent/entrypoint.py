@@ -24,6 +24,8 @@
   C6_OUTBOX_DIR       追踪批次落盘目录（C6 启用时），默认 /var/lib/c6-outbox；
                       启动时重放目录里未上报成功的批次
   C6_RECORD_DECISION  默认 false；true 时把 DSH 最终回答原文作为 decision 事件入库
+  C6_RECORD_THINKING  默认 true；DSH 每段 thinking 全文作为 reasoning 事件入库，
+                      false 则只记工具调用
   DSH_BIN             默认 dsh
   DSH_HOME            可选，DSH 配置目录（镜像里通常挂载）
   DSH_PROFILE         默认 headless
@@ -101,6 +103,7 @@ class Settings:
     c6_collector: str | None
     outbox_dir: Path
     c6_record_decision: bool
+    c6_record_thinking: bool
     dsh_bin: str
     dsh_home: str | None
     dsh_profile: str
@@ -150,6 +153,7 @@ class Settings:
             c6_collector=_env("C6_COLLECTOR_URL") or None,
             outbox_dir=Path(_env("C6_OUTBOX_DIR", "/var/lib/c6-outbox")),
             c6_record_decision=_env_bool("C6_RECORD_DECISION", False),
+            c6_record_thinking=_env_bool("C6_RECORD_THINKING", True),
             dsh_bin=_env("DSH_BIN", "dsh"),
             dsh_home=_env("DSH_HOME") or None,
             dsh_profile=_env("DSH_PROFILE", "headless"),
@@ -427,6 +431,7 @@ class DshAgent:
                 },
                 context_summary="triage 命令输入摘要",
                 record_decision=self.s.c6_record_decision,
+                record_thinking=self.s.c6_record_thinking,
                 **run_options,
             )
             verdict = _extract_json(dsh_result.final_text or "") or _fallback_verdict(business)

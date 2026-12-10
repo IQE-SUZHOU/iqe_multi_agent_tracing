@@ -161,6 +161,13 @@ class StepTraceSession:
             attributes={"gen_ai.tool.name": name, "gen_ai.tool.call.id": call_id},
         )
 
+    def reasoning(self, text: str, *, time_ns: int | None = None) -> SpanEvent:
+        """Record one model reasoning block as a full-text ``reasoning`` event."""
+        contents = self._make_contents("reasoning", text.encode("utf-8"), "text/plain")
+        return self._emit(
+            "reasoning", time_ns or time.time_ns(), summary=text, contents=contents
+        )
+
     def decision(self, summary: str, *, time_ns: int | None = None) -> SpanEvent:
         return self._emit("decision", time_ns or time.time_ns(), summary=summary)
 
