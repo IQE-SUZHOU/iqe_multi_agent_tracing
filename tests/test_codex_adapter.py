@@ -154,6 +154,85 @@ def test_mapper_supports_reasoning_summary_parts_and_switch() -> None:
     assert [event.kind for event in quiet.events] == ["step_started"]
 
 
+def test_mapper_supports_reasoning_content_parts() -> None:
+    # MiniMax 经 codex exec 的 reasoning 项：summary 为空，正文在 content[].text
+    session = StepTraceSession(_CONTEXT)
+    session.start()
+    mapper = CodexEventMapper(session, "run-c")
+    completed = {
+        "type": "item.completed",
+        "item": {
+            "id": "item_11",
+            "type": "reasoning",
+            "summary": [],
+            "content": [
+                {"type": "reasoning_text", "text": "先判路径"},
+                {"type": "reasoning_text", "text": "再看证据"},
+            ],
+        },
+    }
+    assert mapper.apply(completed, 4_000_000_000) is True
+    event = session.events[-1]
+    assert event.kind == "reasoning"
+    assert event.summary == "先判路径\n再看证据"
+    assert event.contents[0].body.decode("utf-8") == "先判路径\n再看证据"
+
+
+def test_replay_session_reasoning_from_rollout(tmp_path, monkeypatch) -> None:
+    from iqe_c6_trace.adapters.codex import _replay_session_reasoning
+
+    thread = "01a25f2a-d188-7a83-98d2-8dd81cc495da"
+    day = tmp_path / "sessions" / "2026" / "12" / "10"
+    day.mkdir(parents=True)
+    rollout = day / f"rollout-2026-12-10T08-56-11-{thread}.jsonl"
+    lines = [
+        {
+            "timestamp": "2026-12-10T08:56:12.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "reasoning",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "第一步推理"}],
+            },
+        },
+        {
+            "timestamp": "2026-12-10T08:56:13.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "reasoning",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "第二步推理"}],
+            },
+        },
+        {
+            "timestamp": "2026-12-10T08:56:14.000Z",
+            "type": "response_item",
+            "payload": {"type": "message", "role": "assistant", "content": []},
+        },
+    ]
+    rollout.write_text("\n".join(json.dumps(row) for row in lines) + "\n")
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    session = StepTraceSession(_CONTEXT)
+    session.start()
+    mapper = CodexEventMapper(session, thread)
+    _replay_session_reasoning(mapper)
+    texts = [
+        event.contents[0].body.decode("utf-8")
+        for event in session.events
+        if event.kind == "reasoning"
+    ]
+    assert texts == ["第一步推理", "第二步推理"]
+
+    # stdout 已产出 reasoning 时不重复补录
+    session2 = StepTraceSession(_CONTEXT)
+    session2.start()
+    mapper2 = CodexEventMapper(session2, thread)
+    mapper2.reasoning_count = 1
+    _replay_session_reasoning(mapper2)
+    assert [event.kind for event in session2.events] == ["step_started"]
+
+
 def _fake_codex(tmp_path, body: str, exit_code: int = 0, final_text: str = "fake final reply"):
     script = tmp_path / "fake-codex"
     script.write_text(
@@ -165,7 +244,7 @@ def _fake_codex(tmp_path, body: str, exit_code: int = 0, final_text: str = "fake
         "esac; done\n"
         "inp=$(cat)\n"
         'printf \'%s\' "$inp" > "${out}.stdin"\n'
-        f'printf \'%s\' {json.dumps(final_text)} > "$out"\n'
+        f"printf '%s' {json.dumps(final_text)} > \"$out\"\n"
         f"cat <<'EOF'\n{body}EOF\n"
         f"exit {exit_code}\n"
     )

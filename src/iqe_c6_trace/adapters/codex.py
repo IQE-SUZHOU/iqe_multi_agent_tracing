@@ -8,10 +8,13 @@ Workers read the JSONL stdout of a non-interactive Codex run.
 The final reply is read from ``--output-last-message`` for business validation.
 """
 
+import json
+import os
 import secrets
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -168,18 +171,73 @@ def _is_error(item: dict[str, Any], item_type: str, status: str | None) -> bool:
 
 
 def _reasoning_text(item: dict[str, Any]) -> str:
-    """Reasoning items carry raw text on some versions and summary parts on others."""
+    """Reasoning items vary: raw text, summary parts, or content parts.
+
+    codex exec 的完成项可能只带 ``content: [{"type": "reasoning_text", ...}]``，
+    ``summary`` 为空列表（MiniMax 即如此），需一并拼接。
+    """
     text = str(item.get("text") or "").strip()
     if text:
         return text
-    parts = item.get("summary")
-    if isinstance(parts, list):
-        return "\n".join(
+    for key in ("summary", "content"):
+        parts = item.get(key)
+        if not isinstance(parts, list):
+            continue
+        text = "\n".join(
             str(part.get("text") or "")
             for part in parts
             if isinstance(part, dict) and part.get("text")
         ).strip()
+        if text:
+            return text
     return ""
+
+
+def _replay_session_reasoning(mapper: "CodexEventMapper", codex_home: str | None = None) -> None:
+    """从 Codex 会话文件补录 reasoning 全文。
+
+    本版本 codex exec --json 的 stdout 不推送 reasoning 项（只写会话文件），
+    运行结束后按 thread_id 找到 rollout-*.jsonl 补发 reasoning 事件。
+    仅当 stdout 未产出任何 reasoning 事件时执行，避免未来版本重复采集。
+    best-effort：任何解析/读取失败都静默跳过，不影响步骤状态。
+    """
+    if mapper.reasoning_count or not mapper.record_thinking:
+        return
+    thread = mapper.run_ref
+    if not thread:
+        return
+    home = Path(codex_home or os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+    try:
+        matches = sorted(home.glob(f"sessions/**/rollout-*-{thread}.jsonl"))
+        if not matches:
+            return
+        for line in matches[-1].read_text(encoding="utf-8").splitlines():
+            try:
+                frame = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if frame.get("type") != "response_item":
+                continue
+            payload = frame.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") != "reasoning":
+                continue
+            text = _reasoning_text(payload)
+            if not text:
+                continue
+            time_ns = None
+            stamp = frame.get("timestamp")
+            if stamp:
+                try:
+                    time_ns = int(
+                        datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+                        * 1_000_000_000
+                    )
+                except ValueError:
+                    time_ns = None
+            mapper.session.reasoning(text, time_ns=time_ns)
+            mapper.reasoning_count += 1
+    except OSError:
+        return
 
 
 class CodexEventMapper:
@@ -195,6 +253,7 @@ class CodexEventMapper:
         self.session = session
         self.run_ref = run_ref or secrets.token_hex(8)
         self.record_thinking = record_thinking
+        self.reasoning_count = 0
         self._started_ns: dict[str, int] = {}
 
     def set_run_ref(self, run_ref: str) -> None:
@@ -214,6 +273,7 @@ class CodexEventMapper:
             if not text:
                 return False
             self.session.reasoning(text, time_ns=arrived_ns)
+            self.reasoning_count += 1
             return True
         if item.get("type") not in _TOOL_ITEM_TYPES:
             return False
@@ -281,6 +341,8 @@ def trace_codex_step(
         session.finish("timeout" if isinstance(exc, CodexTimeoutError) else "failed")
         raise
     completed = result.exit_code == 0 and result.finish_reason in (None, "completed")
+    env_map = run_options.get("env") if isinstance(run_options.get("env"), dict) else None
+    _replay_session_reasoning(mapper, env_map.get("CODEX_HOME") if env_map else None)
     if record_decision and result.final_text:
         session.decision(result.final_text)
     session.finish("ok" if completed else "failed")

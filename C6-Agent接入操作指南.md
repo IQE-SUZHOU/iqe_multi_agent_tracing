@@ -2,6 +2,8 @@
 
 适用范围为 A/D 组的 DeepSeek Harness（DSH）Agent 和 B 组的 Codex CLI Agent。接入完成后，可以用编排层派发的任务和步骤标识，在 C6 下钻查询工具调用、结果、执行上下文和业务决策摘要。
 
+本仓库已提供按编排层 12 个 `stage.mode` 容器化的现成落地（DSH 3 个 + Codex 9 个，含思考档位、失败尝试上报与 outbox 重放），部署步骤、实测数据与已知限制见 [deploy/agents/README.md](deploy/agents/README.md)。
+
 ## 1. 联调准备
 
 | 入口 | 本机 Docker 联调地址 | 用途 |
@@ -10,8 +12,8 @@
 | C6 HTTP | `http://127.0.0.1:18090` | 上传正文、查询时间线及单步明细 |
 | C6 就绪检查 | `http://127.0.0.1:18090/readyz` | 检查 C6 与数据库连通 |
 
-1. 向 C 组确认测试环境的两个地址和 C6 Bearer Token。正文上传和查询都需要该 Token。当前本地 Collector 接收端通过测试网络访问，Collector 转发到 C6 时携带配置好的 Token。
-2. 从 **Agent Worker 所在环境** 检查网络。在 C6 Compose 的同一网络内，服务可使用 `http://otel-collector:4318/v1/traces` 和 `http://c6-trace:8090`。其他容器或机器使用 C 组确认的可达地址。Token 通过部署密钥注入 Worker，采集代码只在上传正文和查询时使用。
+1. 向 C 组确认测试环境的两个地址和鉴权方式。本仓库自带的 C6 部署可设 `C6_ALLOW_INSECURE=true` 关闭令牌校验（内网默认）；关闭后查询、正文和 OTLP 上报都不校验 `Authorization`，客户端携带占位值或不带均可。对接要求令牌的环境时，正文上传和查询都需要该 Token，Collector 转发到 C6 时会携带配置好的 Token。
+2. 从 **Agent Worker 所在环境** 检查网络。在 C6 Compose 的同一网络内，服务可使用 `http://otel-collector:4318/v1/traces` 和 `http://c6-trace:8090`。其他容器或机器使用 C 组确认的可达地址。启用鉴权时，Token 通过部署密钥注入 Worker，采集代码只在上传正文和查询时使用；免鉴权部署可保留占位值。
 3. 各组选定一个已有的 `stage.mode` 作为首个接入点，沿用该阶段的 RabbitMQ 业务账号、命令队列及回执路由。联调真 Agent 时用隔离的测试队列环境，或让该测试 mode 仅由目标 Agent 消费，避免和 Mock 分到同一批任务。
 
 C 组已提供接收、入库和查询服务。自行搭建联调环境时，先按部署说明配置 `.env`，再在 C6 仓库运行 `docker compose up -d otel-collector`。C6 宿主机端口以 `C6_HTTP_PORT` 配置为准。各组在现有 Worker 中接入下列运行时采集逻辑，并复用自己的 RabbitMQ 回执发布入口。
@@ -416,6 +418,6 @@ print(f"{task_id} OK，4 条有序事件，正文可读")
 | 时间线已有业务结果，明细只有 `step.completed` | 检查 Worker 是否订阅运行时事件、是否收到发布确认、outbox 是否释放，以及 Collector 导出状态 |
 | Collector 返回 2xx，C6 查询为空 | 先查 Collector 导出日志和 C6 入库，再核对 `task_id` 后缀、`sub_task_id`、`step_id`、`attempt` 是否与命令一致 |
 | 明细有记录，正文返回 404 | 检查正文上传响应，以及 `content_ref` 是否与返回的 `content_id` 一致 |
-| 正文接口返回 401 或 409 | 401 核对目标环境的 Bearer Token。409 核对重发是否保持同一个正文 ID 和同一份字节 |
+| 正文接口返回 401 或 409 | 401 核对目标环境的 Bearer Token（本仓库 C6 若已设 `C6_ALLOW_INSECURE=true` 不应出现 401，检查是否连到了鉴权模式实例）。409 核对重发是否保持同一个正文 ID 和同一份字节 |
 
 服务部署与字段实现可查阅 [C6 部署说明](DEPLOYMENT.md) 和 [C6 架构设计](C6-架构设计.md)。

@@ -8,7 +8,7 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 const token = () => $("api-token").value.trim();
-const apiHeaders = () => ({ Authorization: `Bearer ${token()}` });
+const apiHeaders = () => (token() ? { Authorization: `Bearer ${token()}` } : {});
 
 function setNotice(message = "") {
   $("notice").textContent = message;
@@ -43,10 +43,10 @@ function prettyStatus(status) {
 }
 
 async function request(path) {
-  if (!token()) throw new Error("请先填写访问令牌");
   const response = await fetch(path, { headers: apiHeaders() });
   let body = null;
   try { body = await response.json(); } catch (_) { /* response may have no JSON body */ }
+  if (response.status === 401) throw new Error("需要访问令牌：请在上方填写后重试");
   if (!response.ok) throw new Error(body?.detail || `请求失败（${response.status}）`);
   return body;
 }
@@ -149,8 +149,8 @@ async function loadEvents(taskId, stepId, attempt) {
 }
 
 async function requestText(path) {
-  if (!token()) throw new Error("请先填写访问令牌");
   const response = await fetch(path, { headers: apiHeaders() });
+  if (response.status === 401) throw new Error("需要访问令牌：请在上方填写后重试");
   if (!response.ok) {
     let detail = `请求失败（${response.status}）`;
     try { detail = (await response.json())?.detail || detail; } catch (_) { /* non-JSON error body */ }
@@ -201,4 +201,6 @@ $("agent-events").addEventListener("click", (event) => {
 $("close-content").addEventListener("click", closeContent);
 $("content-modal").addEventListener("click", (event) => { if (event.target === $("content-modal")) closeContent(); });
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeContent(); });
+
+loadRecent().catch((error) => setNotice(error.message));
 

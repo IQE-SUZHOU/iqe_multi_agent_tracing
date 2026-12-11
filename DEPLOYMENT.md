@@ -1,6 +1,6 @@
 # iqe-c6-trace
 
-C6 sidecar trace service for the IQE Agent workflow. It observes RabbitMQ command/result messages, accepts agent spans through an OpenTelemetry Collector, stores execution summaries and ordered events in PostgreSQL, and exposes authenticated query and content APIs.
+C6 sidecar trace service for the IQE Agent workflow. It observes RabbitMQ command/result messages, accepts agent spans through an OpenTelemetry Collector, stores execution summaries and ordered events in PostgreSQL, and exposes query and content APIs with optional bearer-token auth.
 
 ## Run locally
 
@@ -10,19 +10,25 @@ Requirements: Python 3.11+, PostgreSQL 15+, and optionally the existing CI Rabbi
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 export C6_DATABASE_URL=postgresql://c6:c6@127.0.0.1:5432/c6
-export C6_API_TOKENS=dev-token
+export C6_ALLOW_INSECURE=true   # 内网/本地免令牌；需要鉴权时改用 C6_API_TOKENS=dev-token
 .venv/bin/c6-trace serve --host 0.0.0.0 --port 8090
 ```
 
 The service applies SQL migrations at startup. Configure `C6_AMQP_ENABLED=true` and `C6_AMQP_URL` to attach the read-only RabbitMQ sidecar. It binds durable C6 queues to `ci.cmd.#`, `ci.result.#`, and `ci.event.#`. The RabbitMQ user needs configure permission on the sidecar queues, read permission on those queues, and read permission on the source exchanges.
 
-For a container-based local deployment, copy `.env.example` to `.env`, set strong values for both secrets, and run:
+For a container-based local deployment, copy `.env.example` to `.env` (the template defaults to `C6_ALLOW_INSECURE=true` for intranet use), set the PostgreSQL password, and run:
 
 ```bash
 docker compose up --build
 ```
 
-The compose stack starts PostgreSQL, C6, and an OpenTelemetry Collector Contrib with a persistent on-disk export queue. Set `C6_AMQP_ENABLED=true` and the RabbitMQ URL in `.env` to enable business-message observation. The collector exports OTLP JSON to C6 and authenticates with the configured API token.
+The compose stack starts PostgreSQL, C6, and an OpenTelemetry Collector Contrib with a persistent on-disk export queue. Set `C6_AMQP_ENABLED=true` and the RabbitMQ URL in `.env` to enable business-message observation. The collector forwards to C6 with `C6_API_TOKENS` when token auth is enabled.
+
+### Token authentication
+
+Intranet deployments can run without bearer tokens: set `C6_ALLOW_INSECURE=true` and leave `C6_API_TOKENS` empty (the provided `.env.example` does this by default). In this mode the Web UI, query APIs, content APIs, and OTLP ingest accept requests without an `Authorization` header. This does not authenticate clients, so only enable it on a controlled network.
+
+To require tokens, set `C6_ALLOW_INSECURE=false` and configure `C6_API_TOKENS` (comma-separated). Clients must then send `Authorization: Bearer <token>`.
 
 ### Attach to a RabbitMQ inside an existing bridge-network container
 
@@ -43,7 +49,7 @@ C6_AMQP_URL=amqp://c6:<same-local-password>@rabbitmq:5672/
 
 Then start the broker profile with `docker compose --profile bus up --build`. The profile's fallback RabbitMQ password is for local testing only. Production deployments should use the organization's managed broker and a dedicated C6 account.
 
-For local-only tests without a token, explicitly set `C6_ALLOW_INSECURE=true`. Do not use this setting outside local development.
+For local-only tests without the token stack, keep `C6_ALLOW_INSECURE=true`; never enable it on a network reachable by untrusted clients.
 
 ## Agent trace reporting
 
@@ -78,7 +84,7 @@ Publish the business output and wait for its RabbitMQ publisher confirm before r
 
 ## Query APIs
 
-All trace and content endpoints require `Authorization: Bearer <token>`.
+All trace and content endpoints require `Authorization: Bearer <token>` unless `C6_ALLOW_INSECURE=true` (intranet tokenless mode).
 
 | Endpoint | Purpose |
 |---|---|

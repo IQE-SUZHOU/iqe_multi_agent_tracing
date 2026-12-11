@@ -1,0 +1,226 @@
+# 12 个编排层 mode 的真实 LLM Agent 容器 + 专用 all-in-one 编排层。
+#
+# 拓扑（全部本机）：
+#   ci-workflow-allinone   编排层 + PG + RabbitMQ（18082/25674/25676），RUN_MOCK_AGENTS=0，
+#                          q.agent.* 全部留给下面的真实 Agent（不与既有两套 allinone 抢队列）
+#   12 个 agent-<stage>-<mode>   network_mode: host，直连 127.0.0.1:25674 取命令、
+#                          127.0.0.1:18082 取任务详情、127.0.0.1:18091 报 C6（复用 c6-trace-it）
+#
+# 用法：
+#   1) 先补齐 deploy/agents/.env（参考 .env.example；含 MINIMAX_*、CI_DEMO_PASS、C6_API_TOKEN）
+#   2) ./build.sh && docker compose up -d
+#   3) 触发巡检：curl -X POST http://127.0.0.1:18082/api/scan 或 UI http://127.0.0.1:18082
+#
+# 运行时分配（3 DSH + 9 Codex）：
+#   DSH   monitor.scan triage.classify remediation.fix（简短输出、单步收敛的 mode）
+#   Codex reproduction.evidence/verify regression.check/bisect reporting.subtask
+#         reviewer.gate1/gate2/gate3 ticketing.create（步数多或节点超时紧，Codex 更稳）
+name: iqe-llm-agents
+
+services:
+  # ---------------------------------------------------------------- 编排层（专用实例）
+  ci-workflow-allinone:
+    image: local/iqe-allinone:develop-20261207-1502-3d77930
+    container_name: ci-workflow-allinone
+    restart: unless-stopped
+    ports:
+      - "18082:8080"   # 编排层 HTTP/API/UI
+      - "25674:5672"   # RabbitMQ AMQP（agent 账号在此 broker 上）
+      - "25676:15672"  # RabbitMQ 管理台
+    environment:
+      CI_DEMO_PASS: ${CI_DEMO_PASS}
+      RUN_MOCK_AGENTS: "0"
+      SCHEDULER_ENABLED: "false"
+    volumes:
+      - ci-workflow-pg:/var/lib/postgresql
+
+  # ---------------------------------------------------------------- DSH 运行时（3 个）
+  # 判定类任务里 DSH/MiniMax 容易自行探索容器（verify 曾 21 步烧穿 55s 预算），
+  # reproduction/regression/reporting 七个 mode 改用 Codex；
+  # DSH 只保留一次 echo 即收敛的 mode
+  agent-monitor-scan:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: monitor.scan
+      AGENT_RUNTIME: dsh
+      AMQP_URL: amqp://ci_agent_monitor_scan:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/node:/opt/node:ro
+      - /home/amd/.dsh/profiles/headless:/opt/dsh-profile:ro
+      - agent-monitor-scan:/var/lib/llm-agent
+
+  agent-triage-classify:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: triage.classify
+      AGENT_RUNTIME: dsh
+      AMQP_URL: amqp://ci_agent_triage_classify:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/node:/opt/node:ro
+      - /home/amd/.dsh/profiles/headless:/opt/dsh-profile:ro
+      - agent-triage-classify:/var/lib/llm-agent
+
+  agent-remediation-fix:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: remediation.fix
+      AGENT_RUNTIME: dsh
+      AMQP_URL: amqp://ci_agent_remediation_fix:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/node:/opt/node:ro
+      - /home/amd/.dsh/profiles/headless:/opt/dsh-profile:ro
+      - agent-remediation-fix:/var/lib/llm-agent
+
+  agent-reproduction-evidence:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: reproduction.evidence
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_reproduction_evidence:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-reproduction-evidence:/var/lib/llm-agent
+
+  agent-reproduction-verify:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: reproduction.verify
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_reproduction_verify:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-reproduction-verify:/var/lib/llm-agent
+
+  agent-regression-check:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: regression.check
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_regression_check:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-regression-check:/var/lib/llm-agent
+
+  agent-regression-bisect:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: regression.bisect
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_regression_bisect:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-regression-bisect:/var/lib/llm-agent
+
+  agent-reporting-subtask:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: reporting.subtask
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_reporting_subtask:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-reporting-subtask:/var/lib/llm-agent
+
+  # ---------------------------------------------------------------- Codex 运行时（9 个）
+  agent-reviewer-gate1:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: reviewer.gate1
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_reviewer_gate1:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-reviewer-gate1:/var/lib/llm-agent
+
+  agent-reviewer-gate2:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: reviewer.gate2
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_reviewer_gate2:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-reviewer-gate2:/var/lib/llm-agent
+
+  agent-reviewer-gate3:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: reviewer.gate3
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_reviewer_gate3:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-reviewer-gate3:/var/lib/llm-agent
+
+  agent-ticketing-create:
+    image: local/iqe-llm-agent:dev
+    restart: unless-stopped
+    network_mode: host
+    stop_grace_period: 150s
+    env_file: [.env]
+    environment:
+      AGENT_MODE: ticketing.create
+      AGENT_RUNTIME: codex
+      AMQP_URL: amqp://ci_agent_ticketing_create:${CI_DEMO_PASS}@127.0.0.1:25674/ci
+    volumes:
+      - /home/amd/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-unknown-linux-musl:/opt/codex:ro
+      - agent-ticketing-create:/var/lib/llm-agent
+
+volumes:
+  ci-workflow-pg:
+  agent-monitor-scan:
+  agent-triage-classify:
+  agent-remediation-fix:
+  agent-reproduction-evidence:
+  agent-reproduction-verify:
+  agent-regression-check:
+  agent-regression-bisect:
+  agent-reporting-subtask:
+  agent-reviewer-gate1:
+  agent-reviewer-gate2:
+  agent-reviewer-gate3:
+  agent-ticketing-create:

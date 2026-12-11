@@ -380,9 +380,6 @@ def verify_scan_event(args: argparse.Namespace, scan_id: str) -> int:
 
 def main() -> int:
     args = parse_args()
-    if not args.token:
-        print("缺少令牌：设置 C6_TOKEN 环境变量或传 --token", file=sys.stderr)
-        return 2
 
     config = request_json("GET", f"{args.orchestrator}/api/config")
     build = config.get("build", {})

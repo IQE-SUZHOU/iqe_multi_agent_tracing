@@ -17,7 +17,8 @@ services:
     build: .
     environment:
       C6_DATABASE_URL: postgresql://c6:${C6_POSTGRES_PASSWORD}@postgres:5432/c6
-      C6_API_TOKENS: ${C6_API_TOKENS:?Set C6_API_TOKENS}
+      C6_API_TOKENS: ${C6_API_TOKENS:-}
+      C6_ALLOW_INSECURE: ${C6_ALLOW_INSECURE:-false}
       C6_AMQP_ENABLED: ${C6_AMQP_ENABLED:-false}
       C6_AMQP_URL: ${C6_AMQP_URL:-}
       C6_AMQP_CMD_EXCHANGE: ${C6_AMQP_CMD_EXCHANGE:-ci.cmd}
@@ -44,7 +45,7 @@ services:
       - ./deploy/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
       - c6-otel-buffer:/var/lib/otelcol
     environment:
-      C6_API_TOKEN: ${C6_API_TOKENS:?Set C6_API_TOKENS}
+      C6_API_TOKEN: ${C6_API_TOKENS:-}
     ports:
       - "4318:4318"
     depends_on:
